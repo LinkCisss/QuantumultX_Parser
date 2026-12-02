@@ -1,0 +1,6 @@
+/ip-quality.sqlite3*
+/ip-quality/*.sqlite3*
+/ip-quality/.env
+/ip-quality/.env.*
+/ip-quality/gateway.env
+/ip-quality/__pycache__/
