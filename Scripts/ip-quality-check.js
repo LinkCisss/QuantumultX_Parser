@@ -1,4 +1,4 @@
-// Set mode to "phone" only in a private, on-device script copy.
+// Configure phone modes only in a private, on-device script copy.
 const localConfig = {
   gateway: "http://127.0.0.1:8765",
   token: "",
@@ -13,6 +13,15 @@ const phoneConfig = {
   scamalyticsUser: "",
   scamalyticsKey: "",
 };
+
+const phoneLabelsConfig = {
+  accessKey: "",
+};
+const phoneCacheKey = "ip-quality-phone-v1-cache";
+const phoneLockKey = "ip-quality-phone-v1-lock";
+const phoneLabelsKey = "ip-quality-phone-v1-labels";
+const phoneLabelsGroup = "IP质量原节点";
+const phoneLabelSuffix = / \| (?:⚪ 未知|(?:🟢 优质|🔵 良好|🟡 一般|🟠 风险|🔴 高危|⚠️ 异常) \d{1,3})$/u;
 
 function qualityCore() {
   const regions = ["US", "SG", "JP", "TW", "KR", "CA", "AU"];
@@ -188,57 +197,184 @@ async function phoneLookup(ip, cache, now) {
   return item.record;
 }
 
+function phoneConfigured() {
+  const { node, ...credentials } = phoneConfig;
+  return Object.values(credentials).every((value) => typeof value === "string" && /^[A-Za-z0-9._~-]+$/.test(value));
+}
+
+function readPhonePrefs(key) {
+  try {
+    return JSON.parse($prefs.valueForKey(key) || "{}");
+  } catch (_) {
+    return {};
+  }
+}
+
+async function ratePhoneNodes(core, names, now) {
+  const observations = await Promise.all(names.map(probeExit));
+  const saved = readPhonePrefs(phoneCacheKey);
+  const cache = Object.fromEntries(Object.entries(saved || {}).filter(([, item]) =>
+    item?.record?.expires > now || item?.scam?.expires > now));
+  const lookups = new Map();
+  for (const { ip4, ip6 } of observations) {
+    for (const ip of [ip4, ip6].filter(Boolean)) {
+      const key = comparableIP(ip);
+      if (!lookups.has(key)) {
+        lookups.set(key, phoneLookup(ip, cache, now).then(
+          (record) => ({ record }),
+          (error) => ({ failure: error instanceof PhoneLookupError ? error.message : "信誉查询失败" }),
+        ));
+      }
+    }
+  }
+  const results = await Promise.all(observations.map(async ({ name, ip4, ip6 }) => {
+    const ips = [ip4, ip6].filter(Boolean);
+    const checks = await Promise.all(ips.map((ip) => lookups.get(comparableIP(ip))));
+    const evidence = checks.map((result) => result.record);
+    const rating = core.assess(evidence, Date.now());
+    const failures = checks.map((result) => result.failure).filter(Boolean);
+    const blocked = evidence.some((record) => record?.blocked) || (rating.score !== null && rating.country === null);
+    const warning = !rating.country || blocked ? rating.reason : "";
+    const details = failures.length ? [...new Set(failures)].join("，") : !ips.length ? "出口探测失败" : warning;
+    const expires = rating.score === null ? 0 : Math.min(...evidence.map((record) => record.expires));
+    return { name, ip4, ip6, details, score: rating.score, country: rating.country, blocked, expires };
+  }));
+  $prefs.setValueForKey(JSON.stringify(cache), phoneCacheKey);
+  return results;
+}
+
+async function verifiedPhoneNode(name) {
+  const result = await $configuration.sendMessage({ action: "get_server_description", content: name });
+  if (result?.error || typeof result?.ret?.[name] !== "string") {
+    throw new PhoneLookupError("请从节点的操作菜单运行，并确认 QX 隧道已开启。");
+  }
+  if (!result.ret[name]) throw new PhoneLookupError("找不到节点：" + name);
+  return result.ret[name];
+}
+
 async function qxPhone(core) {
   const title = "手机 IP 质量";
   const show = (message) => $done({ title, message });
-  const { node, ...credentials } = phoneConfig;
+  const { node } = phoneConfig;
   const name = typeof $environment.params === "string" && $environment.params ? $environment.params : node;
   if (!name) return show("请从节点的操作菜单运行 IP 质量。");
-  if (!Object.values(credentials).every((value) => typeof value === "string" && /^[A-Za-z0-9._~-]+$/.test(value))) {
-    return show("请在手机本地脚本中配置三家查询凭据。");
-  }
-  const key = "ip-quality-phone-v1-cache";
-  const lock = "ip-quality-phone-v1-lock";
+  if (!phoneConfigured()) return show("请在手机本地脚本中配置三家查询凭据。");
   const now = Date.now();
-  if (Number($prefs.valueForKey(lock) || 0) > now - 60000) return show("正在检测，请稍后再试。");
-  $prefs.setValueForKey(String(now), lock);
+  if (Number($prefs.valueForKey(phoneLockKey) || 0) > now - 60000) return show("正在检测，请稍后再试。");
+  $prefs.setValueForKey(String(now), phoneLockKey);
   let message;
   try {
     // Verify the exact tag so a missing node can't be mistaken for its default route.
-    const result = await $configuration.sendMessage({ action: "get_server_description", content: name });
-    if (result?.error || typeof result?.ret?.[name] !== "string") {
-      throw new PhoneLookupError("请从节点的操作菜单运行 IP 质量，并确认 QX 隧道已开启。");
-    }
-    if (!result.ret[name]) throw new PhoneLookupError("找不到节点：" + name);
-    const { ip4, ip6 } = await probeExit(name);
-    const ips = [ip4, ip6].filter(Boolean);
-    let saved;
-    try {
-      saved = JSON.parse($prefs.valueForKey(key) || "{}");
-    } catch (_) {
-      saved = {};
-    }
-    const cache = Object.fromEntries(Object.entries(saved || {}).filter(([, item]) =>
-      item?.record?.expires > now || item?.scam?.expires > now));
-    const lookups = await Promise.allSettled(ips.map((ip) => phoneLookup(ip, cache, now)));
-    $prefs.setValueForKey(JSON.stringify(cache), key);
-    const evidence = lookups.map((result) => result.value);
-    const rating = core.assess(evidence, Date.now());
-    const failures = lookups.flatMap((result) => result.status === "rejected"
-      ? [result.reason instanceof PhoneLookupError ? result.reason.message : "信誉查询失败"]
-      : []);
-    const warning = !rating.country || evidence.some((record) => record?.blocked) ? rating.reason : "";
-    const details = failures.length ? [...new Set(failures)].join("，") : !ips.length ? "出口探测失败" : warning;
+    await verifiedPhoneNode(name);
+    const [{ ip4, ip6, score, country, details }] = await ratePhoneNodes(core, [name], now);
     message = [
-      name, core.label(rating.score) + (rating.country ? " · " + rating.country : ""),
+      name, core.label(score) + (country ? " · " + country : ""),
       "IPv4 " + (ip4 || "未观测"), "IPv6 " + (ip6 || "未观测"), details,
     ].filter(Boolean).join("\n");
   } catch (error) {
     message = error instanceof PhoneLookupError ? error.message : "检测失败，请确认 QX 隧道已开启。";
   } finally {
-    $prefs.removeValueForKey(lock);
+    $prefs.removeValueForKey(phoneLockKey);
   }
   show(message);
+}
+
+function phoneLabelsPath() {
+  const key = phoneLabelsConfig.accessKey;
+  return /^[A-Za-z0-9_-]{32,}$/.test(key) ? "/ip-quality/v1/" + key + "/servers" : "";
+}
+
+// Preserve the original connection fields and replace only the matching tag field.
+function ratedPhoneNode(definition, name, suffix) {
+  if (typeof definition !== "string" || /[\x00-\x1f\x7f]/.test(definition) ||
+      !/^[a-z][a-z0-9-]*\s*=\s*\S/i.test(definition)) return null;
+  const tags = [...definition.matchAll(/(,\s*tag\s*=\s*)([^,]+)(?=,|$)/gi)];
+  if (tags.length !== 1 || tags[0][2].trim() !== name) return null;
+  return definition.replace(tags[0][0], () => tags[0][1] + name + suffix);
+}
+
+function phoneLabelsSubscription(core) {
+  const respond = (status, body = "") => $done({
+    status: "HTTP/1.1 " + status,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "Close" },
+    body,
+  });
+  const path = phoneLabelsPath();
+  const host = Object.entries($request.headers || {}).find(([key]) => key.toLowerCase() === "host")?.[1];
+  const method = String($request.method || "GET").toUpperCase();
+  if (!path || $request.path !== path || !/^127\.0\.0\.1(?::\d{1,5})?$/.test(host || "") ||
+      (method !== "GET" && method !== "HEAD")) {
+    return respond("404 Not Found");
+  }
+
+  const now = Date.now();
+  const state = readPhonePrefs(phoneLabelsKey);
+  const nodes = state?.version === 1 ? state.nodes : null;
+  const lines = Object.entries(nodes || {}).map(([name, node]) => {
+    const fresh = node?.expires > now && validRisk(node.score);
+    const label = fresh && node.blocked ? "⚠️ 异常 " + node.score : core.label(fresh ? node.score : null);
+    return ratedPhoneNode(node?.definition, name, " | " + label);
+  }).filter(Boolean);
+  return lines.length ? respond("200 OK", lines.join("\n") + "\n") : respond("503 Service Unavailable");
+}
+
+async function qxPhoneLabels(core) {
+  const interactive = typeof $environment.params === "string" && !!$environment.params;
+  const finish = (message) => $done(interactive ? { title: "节点名评分", message } : undefined);
+  if (!phoneLabelsPath() || !phoneConfigured()) return finish("请检查本机评分脚本的凭据和访问标识。");
+  const now = Date.now();
+  if (Number($prefs.valueForKey(phoneLockKey) || 0) > now - 60000) return finish("正在检测，请稍后再试。");
+  $prefs.setValueForKey(String(now), phoneLockKey);
+  let message;
+  try {
+    const result = await $configuration.sendMessage({ action: "get_customized_policy", content: phoneLabelsGroup });
+    const candidates = result?.ret?.[phoneLabelsGroup]?.candidates;
+    if (result?.error || !Array.isArray(candidates)) throw new PhoneLookupError("请先添加 IP质量原节点 策略组。");
+    const names = [...new Set(candidates)].filter((name) => typeof name === "string" && name &&
+      !phoneLabelSuffix.test(name));
+    const previous = readPhonePrefs(phoneLabelsKey);
+    const nodes = Object.create(null);
+    for (const name of names) {
+      const saved = previous?.version === 1 && previous.nodes?.[name];
+      if (saved?.definition && ratedPhoneNode(saved.definition, name, "")) nodes[name] = saved;
+    }
+    const save = () => $prefs.setValueForKey(JSON.stringify({ version: 1, nodes }), phoneLabelsKey);
+
+    if (interactive) {
+      for (let index = 0; index < names.length; index += 8) {
+        const batch = names.slice(index, index + 8);
+        const found = await Promise.allSettled(batch.map(verifiedPhoneNode));
+        for (const [offset, match] of found.entries()) {
+          const name = batch[offset];
+          const definition = match.status === "fulfilled" ? match.value.trim() : "";
+          if (ratedPhoneNode(definition, name, "")) {
+            if (nodes[name]?.definition !== definition) nodes[name] = { definition, expires: 0 };
+          } else {
+            delete nodes[name];
+          }
+        }
+        save();
+      }
+    }
+    // Background tasks can read the group but cannot read server descriptions.
+    const next = Object.keys(nodes).sort((a, b) => (nodes[a].checked || 0) - (nodes[b].checked || 0)).slice(0, 2);
+    const ratings = next.length ? await ratePhoneNodes(core, next, now) : [];
+    const checked = Date.now();
+    for (const rating of ratings) {
+      const { name, score, blocked, expires } = rating;
+      Object.assign(nodes[name], { score, blocked, checked, expires: Math.min(expires, checked + 30 * 60000) });
+    }
+    save();
+    const count = Object.keys(nodes).length;
+    message = count ? "已登记 " + count + " 个节点。刷新「IP质量评分」订阅查看名称。" :
+      "没有可登记的原节点，请核对 IP质量原节点 策略组。";
+  } catch (error) {
+    message = error instanceof PhoneLookupError ? error.message : "节点评分失败，请检查 QX 隧道。";
+    if (!interactive) console.log("节点名评分：" + message);
+  } finally {
+    $prefs.removeValueForKey(phoneLockKey);
+  }
+  finish(message);
 }
 
 async function qxMain(core) {
@@ -382,4 +518,8 @@ async function qxMain(core) {
 
 if (typeof module !== "undefined" && module.exports) module.exports = qualityCore();
 else if (localConfig.mode === "phone") qxPhone(qualityCore());
+else if (localConfig.mode === "phone-labels") {
+  if (typeof $request === "undefined") qxPhoneLabels(qualityCore());
+  else phoneLabelsSubscription(qualityCore());
+}
 else qxMain(qualityCore());

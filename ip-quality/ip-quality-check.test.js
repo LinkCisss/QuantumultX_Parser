@@ -12,16 +12,22 @@ const expires = now + 60000;
 const record = { score: 85, country: "US", blocked: false, expires };
 
 async function run(options = {}) {
-  const { variables, policies, selected, cache, response, source = script, params, server, phoneCache } = options;
+  const {
+    variables, policies, selected, cache, response, source = script, params, server, servers, phoneCache,
+    backend, labelState,
+  } = options;
   const actions = [];
   const requests = [];
   const notices = [];
   const logs = [];
   const prefs = new Map(cache ? [[key, JSON.stringify(cache)]] : []);
   const phoneKey = "ip-quality-phone-v1-cache";
+  const labelKey = "ip-quality-phone-v1-labels";
   if (phoneCache) prefs.set(phoneKey, JSON.stringify(phoneCache));
+  if (labelState) prefs.set(labelKey, JSON.stringify(labelState));
   const results = [];
   await vm.runInNewContext(source, {
+    ...(backend ? { $request: backend } : {}),
     $environment: { params, variables: { token: "test-gateway", ...variables } },
     $prefs: {
       valueForKey: (k) => prefs.get(k),
@@ -31,7 +37,7 @@ async function run(options = {}) {
     $configuration: {
       sendMessage: async ({ action, content }) => {
         actions.push({ action, content });
-        if (action === "get_server_description") return { ret: { [content]: server || "" } };
+        if (action === "get_server_description") return { ret: { [content]: servers?.[content] || server || "" } };
         if (action === "get_customized_policy") return { ret: policies };
         if (action === "get_policy_state") return { ret: selected || {} };
         return { ret: {} };
@@ -55,6 +61,7 @@ async function run(options = {}) {
     actions, requests, notices, logs, output: results[0],
     rows: JSON.parse(prefs.get(key) || "{}").rows,
     phoneCache: JSON.parse(prefs.get(phoneKey) || "{}"),
+    labelState: JSON.parse(prefs.get(labelKey) || "{}"),
   };
 }
 
@@ -227,4 +234,91 @@ test("phone does not probe the default route when the chosen node does not exist
   const result = await run({ ...phoneTask, server: "" });
   assert.match(result.output.message, /找不到节点/);
   assert.equal(result.requests.length, 0);
+});
+
+const access = "fixture-only-labels-key-at-least-32-chars";
+const labelPath = "/ip-quality/v1/" + access + "/servers";
+const labelScript = phoneScript
+  .replace('  mode: "phone",', '  mode: "phone-labels",')
+  .replace('  accessKey: "",', '  accessKey: "' + access + '",');
+const labelGroup = "IP质量原节点";
+const labelServer = "anytls=fixture.invalid:443, password=fixture-node-password, tag=" + phoneNode + ", udp-relay=true";
+const labelTask = {
+  source: labelScript,
+  policies: { [labelGroup]: { candidates: [phoneNode] } },
+  response: phoneFixture,
+};
+const authorized = { path: labelPath, headers: { Host: "127.0.0.1:9999" }, method: "GET" };
+
+test("registers a node once and returns a native subscription with its rated name", async () => {
+  const registration = await run({
+    ...labelTask, params: phoneNode, servers: { [phoneNode]: "\n" + labelServer + "\n" },
+  });
+  assert.deepEqual(registration.actions.map(({ action }) => action), ["get_customized_policy", "get_server_description"]);
+  assert.match(registration.output.message, /已登记 1 个节点/);
+  assert.doesNotMatch(JSON.stringify([registration.output, registration.logs]), /fixture-node-password|test-phone/);
+
+  const response = await run({ ...labelTask, backend: authorized, labelState: registration.labelState });
+  assert.equal(response.output.status, "HTTP/1.1 200 OK");
+  assert.equal(response.output.headers["Cache-Control"], "no-store");
+  assert.equal(response.output.body, labelServer.replace(phoneNode, phoneNode + " | 🟢 优质 100") + "\n");
+  assert.equal(response.actions.length + response.requests.length, 0);
+});
+
+test("labels endpoint requires the local host, private path and a read request", async () => {
+  const labelState = {
+    version: 1,
+    nodes: { [phoneNode]: { definition: labelServer, score: 95, expires: Date.now() + 60_000 } },
+  };
+  for (const backend of [
+    { ...authorized, headers: { Host: "192.0.2.1:9999" } },
+    { ...authorized, path: "/ip-quality/v1/guess/servers" },
+    { ...authorized, method: "POST" },
+  ]) {
+    const { output } = await run({ ...labelTask, backend, labelState });
+    assert.equal(output.status, "HTTP/1.1 404 Not Found");
+    assert.equal(output.body, "");
+  }
+  const { output } = await run({ ...labelTask, backend: authorized });
+  assert.equal(output.status, "HTTP/1.1 503 Service Unavailable");
+});
+
+test("scheduled ratings refresh only registered original nodes and hide stale scores", async () => {
+  const labelState = {
+    version: 1,
+    nodes: { [phoneNode]: { definition: labelServer, score: 95, expires: Date.now() - 1 } },
+  };
+  const stale = await run({ ...labelTask, backend: authorized, labelState });
+  assert.match(stale.output.body, /Gemini \| ⚪ 未知/);
+  const scheduled = await run({ ...labelTask, labelState });
+  assert.deepEqual(scheduled.actions, [{ action: "get_customized_policy", content: labelGroup }]);
+  assert.deepEqual(scheduled.requests.slice(0, 2).map((r) => r.opts.policy), [phoneNode, phoneNode]);
+  assert.equal(scheduled.labelState.nodes[phoneNode].score, 100);
+  assert.equal(scheduled.output, undefined);
+
+  const removed = await run({
+    ...labelTask, labelState: scheduled.labelState, policies: { [labelGroup]: { candidates: [] } },
+  });
+  assert.equal(removed.requests.length, 0);
+  assert.deepEqual(removed.labelState.nodes, {});
+});
+
+test("one registration can add multiple originals, reusing provider lookups for a shared exit", async () => {
+  const other = "🇺🇸 美国 E05 IPv6双栈 Gemini";
+  const clone = phoneNode + " | 🟢 优质 95";
+  const malformed = "Malformed server";
+  const registered = await run({
+    ...labelTask,
+    params: phoneNode,
+    policies: { [labelGroup]: { candidates: [phoneNode, other, clone, malformed] } },
+    servers: {
+      [phoneNode]: labelServer,
+      [other]: labelServer.replace(phoneNode, other),
+      [malformed]: labelServer + "\n" + labelServer,
+    },
+  });
+  assert.match(registered.output.message, /已登记 2 个节点/);
+  assert.deepEqual(Object.keys(registered.labelState.nodes), [phoneNode, other]);
+  assert.equal(registered.requests.length, 10);
+  assert.equal(registered.actions.some(({ content }) => content === clone), false);
 });

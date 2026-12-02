@@ -15,6 +15,32 @@ event-interaction ip-quality-phone.js, tag=IP质量, img-url=text.magnifyingglas
 
 手机直接调用三家供应商的 HTTPS 接口，每个 IP 的完整评分缓存 8 小时，Scamalytics 分数最多复用 48 小时。账号额度仍由所有使用同一凭据的设备共用。本地副本含凭据，应放在设备本地并私下传输。Scamalytics 要求在发往其官方 HTTPS 接口的查询参数中传递密钥，分享 QX 网络日志前应去掉这类请求地址。若供应商失败，结果显示未知及对应的简短错误。该模式使用 v1.0.30 build 691 起提供的 `get_server_description` 来确认节点标签。
 
+## iPhone 节点名称显示评分
+
+在独立测试配置里保留原订阅。试用时把评分放在新订阅「IP质量评分」里。效果类似 `🇺🇸 美国 E01 IPv6双栈 Gemini | 🟢 优质 95`。测速仍显示 QX 自己测出的延迟。
+
+1. 在已填写三家凭据的本机脚本副本中，把 `localConfig.mode` 改为 `"phone-labels"`。另存为 `ip-quality-labels.js`，放进「我的 iPhone → Quantumult X → Scripts」。为 `phoneLabelsConfig.accessKey` 生成至少 32 位随机字符，只使用英文字母、数字、下划线或连字符。下方两处 `REPLACE_WITH_PRIVATE_KEY` 都使用这个值。
+2. 在手机 QX 开启「HTTP Backend」，监听地址设为 `127.0.0.1`，端口 `9999`。在测试配置的对应段落添加以下内容。已有段落时只追加段落内的行。
+
+```ini
+[policy]
+static=IP质量原节点, server-tag-regex=^🇺🇸 美国 E01 IPv6双栈 Gemini$
+
+[task_local]
+event-interaction ip-quality-labels.js, tag=登记评分节点, img-url=text.magnifyingglass.system, enabled=true
+*/5 * * * * ip-quality-labels.js, tag=自动检测评分, enabled=true
+
+[http_backend]
+ip-quality-labels.js, tag=评分本机订阅, path=^/ip-quality/v1/REPLACE_WITH_PRIVATE_KEY/servers$, enabled=true
+
+[server_remote]
+http://127.0.0.1:9999/ip-quality/v1/REPLACE_WITH_PRIVATE_KEY/servers, tag=IP质量评分, update-interval=600, opt-parser=false, enabled=true
+```
+
+3. 开启 QX 隧道及计划任务，从 E01 原节点的操作菜单点一次「登记评分节点」。看到登记成功后，更新「IP质量评分」订阅一次，确认列表中出现带后缀的节点。扩大 `server-tag-regex` 的匹配范围后，重新登记一次即可批量纳入其他原节点。
+
+每次计划任务最多检测两个已登记的原节点，评分在本机订阅刷新时写入节点名称。脚本在已超过 30 分钟未获得有效探测、或任一证据不全时给出未知标签。QX 可读取的完整节点描述只在交互任务里取得，因此机场更换节点连接参数后需要重新登记。评分订阅只在设备回环地址响应，需要正确的访问标识。它会返回用于导入节点的连接参数，私下保存脚本和配置。自动切换在此模式下关闭。
+
 ## 在 Mac 启动网关
 
 需要 Python 3.9 或更新版本，无需安装 Python 包。在仓库根目录运行以下命令。启动脚本从进程环境读取凭据，建议将 SQLite 数据库放在仓库外的私有目录。
@@ -94,6 +120,7 @@ node --test ip-quality/ip-quality-check.test.js
 - [Quantumult X 配置 API](https://github.com/crossutility/Quantumult-X/blob/master/sample-configuration-api.js)
 - [Quantumult X 指定出站策略](https://github.com/crossutility/Quantumult-X/blob/master/sample-fetch-opts-policy.js)
 - [Quantumult X 任务配置](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)
+- [Quantumult X 本地 HTTP Backend](https://github.com/crossutility/Quantumult-X/blob/master/sample-backend.js)
 - [IPinfo Lite](https://ipinfo.io/developers/lite-api) 和 [认证方式](https://ipinfo.io/developers#authentication)
 - [AbuseIPDB v2](https://docs.abuseipdb.com/#check-endpoint)
 - [Scamalytics v3](https://docs.scamalytics.com/ip-fraud-risk-api/v3/)
