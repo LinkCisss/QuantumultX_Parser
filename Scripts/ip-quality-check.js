@@ -331,7 +331,7 @@ async function qxPhoneLabels(core) {
     const candidates = result?.ret?.[phoneLabelsGroup]?.candidates;
     if (result?.error || !Array.isArray(candidates)) throw new PhoneLookupError("请先添加 IP质量原节点 策略组。");
     const names = [...new Set(candidates)].filter((name) => typeof name === "string" && name &&
-      !phoneLabelSuffix.test(name));
+      !phoneLabelSuffix.test(name) && !/官网|剩余|流量|到期|套餐|通知/.test(name));
     const previous = readPhonePrefs(phoneLabelsKey);
     const nodes = Object.create(null);
     for (const name of names) {
@@ -341,8 +341,11 @@ async function qxPhoneLabels(core) {
     const save = () => $prefs.setValueForKey(JSON.stringify({ version: 1, nodes }), phoneLabelsKey);
 
     if (interactive) {
-      for (let index = 0; index < names.length; index += 8) {
-        const batch = names.slice(index, index + 8);
+      // An interrupted first registration resumes with the nodes still missing.
+      const unregistered = names.filter((name) => !nodes[name]);
+      const register = unregistered.length ? unregistered : names;
+      for (let index = 0; index < register.length; index += 8) {
+        const batch = register.slice(index, index + 8);
         const found = await Promise.allSettled(batch.map(verifiedPhoneNode));
         for (const [offset, match] of found.entries()) {
           const name = batch[offset];
@@ -357,7 +360,9 @@ async function qxPhoneLabels(core) {
       }
     }
     // Background tasks can read the group but cannot read server descriptions.
-    const next = Object.keys(nodes).sort((a, b) => (nodes[a].checked || 0) - (nodes[b].checked || 0)).slice(0, 2);
+    const next = Object.keys(nodes)
+      .filter((name) => interactive || now - (nodes[name].checked || 0) >= 25 * 60000)
+      .sort((a, b) => (nodes[a].checked || 0) - (nodes[b].checked || 0)).slice(0, 6);
     const ratings = next.length ? await ratePhoneNodes(core, next, now) : [];
     const checked = Date.now();
     for (const rating of ratings) {
@@ -366,7 +371,7 @@ async function qxPhoneLabels(core) {
     }
     save();
     const count = Object.keys(nodes).length;
-    message = count ? "已登记 " + count + " 个节点。刷新「IP质量评分」订阅查看名称。" :
+    message = count ? "已登记 " + count + " / " + names.length + " 个节点。后台会分批测分。刷新「IP质量评分」订阅查看名称。" :
       "没有可登记的原节点，请核对 IP质量原节点 策略组。";
   } catch (error) {
     message = error instanceof PhoneLookupError ? error.message : "节点评分失败，请检查 QX 隧道。";

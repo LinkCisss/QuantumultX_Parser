@@ -24,22 +24,22 @@ event-interaction ip-quality-phone.js, tag=IP质量, img-url=text.magnifyingglas
 
 ```ini
 [policy]
-static=IP质量原节点, server-tag-regex=^🇺🇸 美国 E01 IPv6双栈 Gemini$
+static=IP质量原节点, resource-tag-regex=^公司一年的$
 
 [task_local]
-event-interaction ip-quality-labels.js, tag=登记评分节点, img-url=text.magnifyingglass.system, enabled=true
-*/5 * * * * ip-quality-labels.js, tag=自动检测评分, enabled=true
+event-interaction ip-quality-labels.js, tag=整组评分, img-url=text.magnifyingglass.system, enabled=true
+* * * * * ip-quality-labels.js, tag=自动检测评分, enabled=true
 
 [http_backend]
 ip-quality-labels.js, tag=评分本机订阅, path=^/ip-quality/v1/REPLACE_WITH_PRIVATE_KEY/servers$, enabled=true
 
 [server_remote]
-http://127.0.0.1:9999/ip-quality/v1/REPLACE_WITH_PRIVATE_KEY/servers, tag=IP质量评分, update-interval=600, opt-parser=false, enabled=true
+http://127.0.0.1:9999/ip-quality/v1/REPLACE_WITH_PRIVATE_KEY/servers, tag=IP质量评分, update-interval=300, opt-parser=false, enabled=true
 ```
 
-3. 开启 QX 隧道及计划任务，从 E01 原节点的操作菜单点一次「登记评分节点」。看到登记成功后，更新「IP质量评分」订阅一次，确认列表中出现带后缀的节点。扩大 `server-tag-regex` 的匹配范围后，重新登记一次即可批量纳入其他原节点。
+3. 开启 QX 隧道及计划任务，从「公司一年的」任一原节点的操作菜单点一次「整组评分」。看到登记数量后，更新「IP质量评分」订阅一次。初次登记中断时，再次点「整组评分」会优先补齐尚未登记的节点。
 
-每次计划任务最多检测两个已登记的原节点，评分在本机订阅刷新时写入节点名称。脚本在已超过 30 分钟未获得有效探测、或任一证据不全时给出未知标签。QX 可读取的完整节点描述只在交互任务里取得，因此机场更换节点连接参数后需要重新登记。评分订阅只在设备回环地址响应，需要正确的访问标识。它会返回用于导入节点的连接参数，私下保存脚本和配置。自动切换在此模式下关闭。
+每次计划任务最多检测六个待测或距离上次探测已满 25 分钟的原节点，评分在本机订阅刷新时写入节点名称。QX 原生的订阅标题图标负责批量测速。脚本在已超过 30 分钟未获得有效探测、或任一证据不全时给出未知标签。QX 可读取的完整节点描述只在交互任务里取得，因此机场更换节点连接参数后需要重新登记。评分订阅只在设备回环地址响应，需要正确的访问标识。它会返回用于导入节点的连接参数，私下保存脚本和配置。自动切换在此模式下关闭。
 
 ## 在 Mac 启动网关
 

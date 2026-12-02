@@ -255,7 +255,7 @@ test("registers a node once and returns a native subscription with its rated nam
     ...labelTask, params: phoneNode, servers: { [phoneNode]: "\n" + labelServer + "\n" },
   });
   assert.deepEqual(registration.actions.map(({ action }) => action), ["get_customized_policy", "get_server_description"]);
-  assert.match(registration.output.message, /已登记 1 个节点/);
+  assert.match(registration.output.message, /已登记 1 \/ 1 个节点/);
   assert.doesNotMatch(JSON.stringify([registration.output, registration.logs]), /fixture-node-password|test-phone/);
 
   const response = await run({ ...labelTask, backend: authorized, labelState: registration.labelState });
@@ -317,8 +317,30 @@ test("one registration can add multiple originals, reusing provider lookups for 
       [malformed]: labelServer + "\n" + labelServer,
     },
   });
-  assert.match(registered.output.message, /已登记 2 个节点/);
+  assert.match(registered.output.message, /已登记 2 \/ 3 个节点/);
   assert.deepEqual(Object.keys(registered.labelState.nodes), [phoneNode, other]);
   assert.equal(registered.requests.length, 10);
   assert.equal(registered.actions.some(({ content }) => content === clone), false);
+});
+
+test("one group action registers 146 nodes and scheduled scoring advances in six-node batches", async () => {
+  const names = Array.from({ length: 146 }, (_, i) => "节点 " + (i + 1));
+  const options = {
+    ...labelTask,
+    policies: { [labelGroup]: { candidates: [...names, "套餐通知"] } },
+  };
+  const first = await run({
+    ...options,
+    params: names[0],
+    servers: Object.fromEntries(names.map((name) => [name, labelServer.replace(phoneNode, name)])),
+  });
+  assert.match(first.output.message, /已登记 146 \/ 146 个节点/);
+  assert.equal(Object.values(first.labelState.nodes).filter((node) => node.score === 100).length, 6);
+  const next = await run({ ...options, labelState: first.labelState, phoneCache: first.phoneCache });
+  assert.equal(next.requests.length, 12);
+  assert.equal(Object.values(next.labelState.nodes).filter((node) => node.score === 100).length, 12);
+  const feed = await run({ ...options, labelState: next.labelState, backend: authorized });
+  assert.equal(feed.output.body.trim().split("\n").length, 146);
+  assert.match(feed.output.body, /节点 12 \| 🟢 优质 100/);
+  assert.match(feed.output.body, /节点 13 \| ⚪ 未知/);
 });
