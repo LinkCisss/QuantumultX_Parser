@@ -12,15 +12,17 @@ const expires = now + 60000;
 const record = { score: 85, country: "US", blocked: false, expires };
 
 async function run(options = {}) {
-  const { variables, policies, selected, cache, response } = options;
+  const { variables, policies, selected, cache, response, source = script, params, server, phoneCache } = options;
   const actions = [];
   const requests = [];
   const notices = [];
   const logs = [];
   const prefs = new Map(cache ? [[key, JSON.stringify(cache)]] : []);
+  const phoneKey = "ip-quality-phone-v1-cache";
+  if (phoneCache) prefs.set(phoneKey, JSON.stringify(phoneCache));
   const results = [];
-  await vm.runInNewContext(script, {
-    $environment: { variables: { token: "test-gateway", ...variables } },
+  await vm.runInNewContext(source, {
+    $environment: { params, variables: { token: "test-gateway", ...variables } },
     $prefs: {
       valueForKey: (k) => prefs.get(k),
       setValueForKey: (v, k) => prefs.set(k, v),
@@ -29,6 +31,7 @@ async function run(options = {}) {
     $configuration: {
       sendMessage: async ({ action, content }) => {
         actions.push({ action, content });
+        if (action === "get_server_description") return { ret: { [content]: server || "" } };
         if (action === "get_customized_policy") return { ret: policies };
         if (action === "get_policy_state") return { ret: selected || {} };
         return { ret: {} };
@@ -46,8 +49,13 @@ async function run(options = {}) {
   });
   assert.equal(results.length, 1);
   assert.equal(prefs.has("ip-quality-v1-lock"), false);
+  assert.equal(prefs.has("ip-quality-phone-v1-lock"), false);
   assert.equal(logs.some((line) => line.includes("test-gateway")), false);
-  return { actions, requests, notices, rows: JSON.parse(prefs.get(key) || "{}").rows, output: results[0] };
+  return {
+    actions, requests, notices, logs, output: results[0],
+    rows: JSON.parse(prefs.get(key) || "{}").rows,
+    phoneCache: JSON.parse(prefs.get(phoneKey) || "{}"),
+  };
 }
 
 test("missing, expired or malformed evidence is unknown", () => {
@@ -115,4 +123,108 @@ test("cached report shows expired reputation as unknown and makes no requests", 
   });
   assert.equal(actions.length + requests.length, 0);
   assert.match(output.message, /未知.*已过期/);
+});
+
+const phoneScript = script
+  .replace('  mode: "probe",', '  mode: "phone",')
+  .replace('  ipinfoToken: "",', '  ipinfoToken: "test-phone-ipinfo",')
+  .replace('  abuseipdbKey: "",', '  abuseipdbKey: "test-phone-abuse",')
+  .replace('  scamalyticsUser: "",', '  scamalyticsUser: "test-phone-scam-user",')
+  .replace('  scamalyticsKey: "",', '  scamalyticsKey: "test-phone-scam",');
+const phoneNode = "🇺🇸 美国 E01 IPv6双栈 Gemini";
+const ipv4 = "8.8.8.8";
+const ipv6 = "2001:4860:4860::8888";
+const ipv6Expanded = "2001:4860:4860:0:0:0:0:8888";
+
+function phoneFixture({ url }) {
+  const endpoint = new URL(url);
+  const json = (value) => ({ statusCode: 200, body: JSON.stringify(value) });
+  if (endpoint.hostname === "api.ipify.org") return { statusCode: 200, body: ipv4 };
+  if (endpoint.hostname === "api6.ipify.org") return { statusCode: 200, body: ipv6 };
+  if (endpoint.hostname === "api.ipinfo.io") {
+    const ip = endpoint.pathname.split("/").at(-1);
+    return json({ ip: ip === ipv6 ? ipv6Expanded : ip, country_code: "US" });
+  }
+  if (endpoint.hostname === "api.abuseipdb.com") {
+    const ip = endpoint.searchParams.get("ipAddress");
+    return json({ data: {
+      ipAddress: ip, isPublic: true, countryCode: "US", usageType: "Fixed Line ISP", abuseConfidenceScore: 0,
+    } });
+  }
+  if (endpoint.hostname === "api11.scamalytics.com") {
+    const ip = endpoint.searchParams.get("ip");
+    return json({ scamalytics: {
+      ip: ip === ipv6 ? ipv6Expanded : ip, status: "ok", mode: "live", scamalytics_score: "0",
+    } });
+  }
+  throw Error("Unexpected destination");
+}
+
+const phoneTask = {
+  source: phoneScript,
+  params: phoneNode,
+  server: "anytls=fixture.invalid:443, password=test-server-secret",
+  variables: { apply: "1", gateway: "https://gateway.invalid" },
+  response: phoneFixture,
+};
+
+test("phone uses the tapped node, validates dual stack and calls only official providers", async () => {
+  const { actions, requests, output, rows, phoneCache } = await run(phoneTask);
+  assert.deepEqual(actions, [{ action: "get_server_description", content: phoneNode }]);
+  assert.equal(requests.length, 8);
+  assert.deepEqual(requests.slice(0, 2).map((r) => r.opts.policy), [phoneNode, phoneNode]);
+  for (const { url, headers, opts } of requests.slice(2)) {
+    const endpoint = new URL(url);
+    assert.equal(endpoint.protocol, "https:");
+    assert.equal(opts.policy, "direct");
+    assert.equal(opts.redirection, false);
+    assert.equal(opts["skip-cert-verify"], false);
+    if (endpoint.hostname === "api.ipinfo.io") {
+      assert.equal(headers.Authorization, "Bearer test-phone-ipinfo");
+      assert.equal(endpoint.search, "");
+    } else if (endpoint.hostname === "api.abuseipdb.com") {
+      assert.equal(headers.Key, "test-phone-abuse");
+      assert.equal(endpoint.searchParams.get("maxAgeInDays"), "90");
+      assert.equal(endpoint.searchParams.has("key"), false);
+    } else {
+      assert.equal(endpoint.hostname, "api11.scamalytics.com");
+      assert.equal(endpoint.pathname, "/v3/test-phone-scam-user/");
+      assert.equal(endpoint.searchParams.get("key"), "test-phone-scam");
+    }
+  }
+  assert.match(output.message, /优质 100/);
+  assert.ok(output.message.includes(ipv6));
+  assert.equal(rows, undefined);
+  assert.equal(phoneCache[ipv4].record.score, 90);
+  assert.doesNotMatch(JSON.stringify({ output, phoneCache }), /test-phone|test-server-secret/);
+});
+
+test("the phone cache avoids repeated provider requests and retains valid fraud data after a refresh", async () => {
+  const first = await run(phoneTask);
+  const cached = await run({ ...phoneTask, phoneCache: first.phoneCache });
+  assert.equal(cached.requests.length, 2);
+  assert.match(cached.output.message, /优质 100/);
+  for (const entry of Object.values(first.phoneCache)) entry.record.expires = Date.now() - 1;
+  const refreshed = await run({ ...phoneTask, phoneCache: first.phoneCache });
+  assert.equal(refreshed.requests.length, 6);
+  assert.equal(refreshed.requests.some(({ url }) => url.includes("scamalytics")), false);
+  assert.match(refreshed.output.message, /优质 100/);
+});
+
+test("phone redacts failed requests and withholds a score when evidence is missing", async () => {
+  const result = await run({
+    ...phoneTask,
+    response: (request) => {
+      if (new URL(request.url).hostname === "api11.scamalytics.com") throw Error(request.url);
+      return phoneFixture(request);
+    },
+  });
+  assert.match(result.output.message, /未知[\s\S]*Scamalytics 无法访问/);
+  assert.doesNotMatch(JSON.stringify([result.output, result.logs, result.phoneCache]), /test-phone|api11\.scamalytics/);
+});
+
+test("phone does not probe the default route when the chosen node does not exist", async () => {
+  const result = await run({ ...phoneTask, server: "" });
+  assert.match(result.output.message, /找不到节点/);
+  assert.equal(result.requests.length, 0);
 });

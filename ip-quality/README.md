@@ -1,6 +1,19 @@
 # Quantumult X IP 质量检测
 
-这个独立任务通过指定节点观察 IPv4 和 IPv6 出口，再向 Mac 网关查询 IP 信誉。同一出口 IP 共享缓存。评分表示已观测到的 IP 信誉和地区一致性，不能证明 ChatGPT 或 Gemini 可以访问。默认 `apply: "0"`，检测只记录结果。
+这个任务通过指定节点观察 IPv4 和 IPv6 出口。iPhone 可直接查三家信誉来源并在本机缓存。Mac 模式通过私有网关查询。评分表示出口 IP 信誉和地区一致性。访问 ChatGPT 或 Gemini 仍需单独实测。
+
+## iPhone 独立使用
+
+1. 单独复制 `Scripts/ip-quality-check.js` 为 `ip-quality-phone.js`。在本机副本把 `localConfig.mode` 设为 `"phone"`，在 `phoneConfig` 中填写四个认证字段。可将 `node` 留空，节点名称会由 QX 操作菜单传入。
+2. 将副本放进「我的 iPhone → Quantumult X → Scripts」。在独立测试配置的 `[task_local]` 加一行。
+
+```ini
+event-interaction ip-quality-phone.js, tag=IP质量, img-url=text.magnifyingglass.system, enabled=true
+```
+
+3. 开启 QX 隧道，从某个节点的操作菜单点「IP质量」。同一次任务显示 IPv4、IPv6 和评分。该模式只有手动检测。
+
+手机直接调用三家供应商的 HTTPS 接口，每个 IP 的完整评分缓存 8 小时，Scamalytics 分数最多复用 48 小时。账号额度仍由所有使用同一凭据的设备共用。本地副本含凭据，应放在设备本地并私下传输。Scamalytics 要求在发往其官方 HTTPS 接口的查询参数中传递密钥，分享 QX 网络日志前应去掉这类请求地址。若供应商失败，结果显示未知及对应的简短错误。该模式使用 v1.0.30 build 691 起提供的 `get_server_description` 来确认节点标签。
 
 ## 在 Mac 启动网关
 
@@ -64,7 +77,7 @@ event-interaction ip-quality-report.js, tag=IP质量缓存, enabled=true
 
 QX 用 `$task.fetch({ opts: { policy } })` 指定节点，访问网关时策略固定为 `direct`。`$configuration.sendMessage` 的 `get_policy_state` 返回策略路径数组，末项是实际节点。`get_customized_policy` 的官方示例展示了调用与 `ret` 包装，脚本沿用本仓库已有策略任务中使用的 `ret[组名].candidates` 结构。应在目标设备上确认该结构以及实际出站路由。若以后启用 `apply: "1"`，`AI服务` 与 `Gemini` 中参与切换的组必须为静态策略组，且节点需是组的直接成员。
 
-## Mac 与手机的地址
+## 网关模式的访问地址
 
 - Mac 的终端能访问 `http://127.0.0.1:8765`。Mac 版 QX 是否也能访问本机网关，取决于隧道对本机地址的处理，可在 QX 的请求日志中检查。
 - iPhone 上的 `127.0.0.1` 指向 iPhone。手机需要能访问 Mac 的私有网络地址。可在同一局域网或受控私有网络上给网关配置一个受信任的 HTTPS 反向代理，代理再转发到 Mac 的 `127.0.0.1:8765`。脚本只允许本机回环走 HTTP。手机侧需要信任证书，且受 Wi-Fi 客户端隔离、Mac 防火墙、QX 隧道路由和 Mac 休眠影响。

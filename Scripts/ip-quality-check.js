@@ -1,9 +1,17 @@
-// For a local QX script copy, fill in only the private gateway URL and token.
+// Set mode to "phone" only in a private, on-device script copy.
 const localConfig = {
   gateway: "http://127.0.0.1:8765",
   token: "",
   apply: "0",
   mode: "probe",
+};
+
+const phoneConfig = {
+  node: "",
+  ipinfoToken: "",
+  abuseipdbKey: "",
+  scamalyticsUser: "",
+  scamalyticsKey: "",
 };
 
 function qualityCore() {
@@ -66,6 +74,173 @@ function validGateway(url) {
     /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/[^\s?#]*)?$/i.test(url);
 }
 
+function qxFetch(url, policy, extra = {}) {
+  return $task.fetch({
+    url, ...extra,
+    opts: { policy, redirection: false, "skip-cert-verify": false, "auto-cookie": false },
+  });
+}
+
+async function request(url, policy, extra) {
+  const result = await qxFetch(url, policy, extra);
+  if (result.statusCode !== 200) throw Error("HTTP " + result.statusCode);
+  return result.body;
+}
+
+async function probeExit(name) {
+  const start = Date.now();
+  const v4 = request("https://api.ipify.org/", name)
+    .then((body) => ({ ip: parseIP(body, 4), ms: Date.now() - start })).catch(() => null);
+  const v6 = request("https://api6.ipify.org/", name)
+    .then((body) => parseIP(body, 6)).catch(() => null);
+  const [ipv4, ipv6] = await Promise.all([v4, v6]);
+  return { name, ip4: ipv4?.ip || null, ip6: ipv6, latency: ipv4?.ms ?? -1 };
+}
+
+function comparableIP(value) {
+  if (typeof value !== "string") throw Error("Invalid IP");
+  if (!value.includes(":")) return parseIP(value, 4);
+  const [left, right] = parseIP(value, 6).split("::");
+  const parts = left ? left.split(":") : [];
+  const tail = right ? right.split(":") : [];
+  return [...parts, ...Array(8 - parts.length - tail.length).fill("0"), ...tail]
+    .map((part) => parseInt(part, 16).toString(16)).join(":");
+}
+
+class PhoneLookupError extends Error {}
+
+async function phoneProvider(name, url, decode, headers = {}) {
+  let response;
+  try {
+    response = await qxFetch(url, "direct", { headers: { Accept: "application/json", ...headers } });
+  } catch (_) {
+    throw new PhoneLookupError(name + " 无法访问");
+  }
+  if (response?.statusCode !== 200) {
+    const status = response?.statusCode;
+    throw new PhoneLookupError(name + (Number.isInteger(status) ? " HTTP " + status : " 响应异常"));
+  }
+  try {
+    return decode(JSON.parse(response.body));
+  } catch (_) {
+    throw new PhoneLookupError(name + " 响应异常");
+  }
+}
+
+function validRisk(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 100;
+}
+
+async function phoneLookup(ip, cache, now) {
+  const key = comparableIP(ip);
+  const item = cache[key] || (cache[key] = {});
+  if (item.record?.expires > now) return item.record;
+  const country = await phoneProvider("IPinfo", "https://api.ipinfo.io/lite/" + ip, (geo) => {
+    if (comparableIP(geo.ip) !== key || geo.bogon === true ||
+        typeof geo.country_code !== "string" || !/^[A-Z]{2}$/.test(geo.country_code)) {
+      throw Error("Invalid geolocation");
+    }
+    return geo.country_code;
+  }, { Authorization: "Bearer " + phoneConfig.ipinfoToken });
+  const abuse = phoneProvider(
+    "AbuseIPDB", "https://api.abuseipdb.com/api/v2/check?maxAgeInDays=90&ipAddress=" + encodeURIComponent(ip),
+    ({ data }) => {
+      if (comparableIP(data.ipAddress) !== key || data.isPublic !== true || !validRisk(data.abuseConfidenceScore)) {
+        throw Error("Invalid abuse data");
+      }
+      return data;
+    },
+    { Key: phoneConfig.abuseipdbKey },
+  );
+  let scam = item.scam;
+  if (!(scam?.expires > now) || !validRisk(scam?.risk)) {
+    const host = "https://api11.scamalytics.com/v3/";
+    const url = host + encodeURIComponent(phoneConfig.scamalyticsUser) + "/?key=" +
+      encodeURIComponent(phoneConfig.scamalyticsKey) + "&ip=" + encodeURIComponent(ip);
+    scam = phoneProvider("Scamalytics", url, ({ scamalytics: data }) => {
+      const raw = data.scamalytics_score;
+      const risk = typeof raw === "string" && /^[0-9]{1,3}$/.test(raw) ? Number(raw) : raw;
+      if (data.status !== "ok" || (data.mode ?? "live") !== "live" ||
+          comparableIP(data.ip) !== key || !validRisk(risk)) {
+        throw Error("Invalid fraud data");
+      }
+      return risk;
+    }).then((risk) => {
+      item.scam = { risk, expires: Date.now() + 48 * 3600000 };
+      return item.scam;
+    });
+  }
+  const [abuseResult, scamResult] = await Promise.allSettled([abuse, scam]);
+  if (scamResult.status === "rejected") throw scamResult.reason;
+  if (abuseResult.status === "rejected") throw abuseResult.reason;
+  const data = abuseResult.value;
+  const risk = scamResult.value.risk;
+  const history = data.abuseConfidenceScore;
+  const agree = country === data.countryCode;
+  const usage = data.usageType;
+  const network = usage === "Fixed Line ISP" || usage === "Mobile ISP" ? 10 : usage ? 5 : 0;
+  const rawScore = 35 * (1 - risk / 100) + 25 * (1 - history / 100) + (agree ? 20 : 0) + network;
+  const lower = Math.floor(rawScore);
+  // Match the gateway's Python round() for scores exactly halfway between two integers.
+  const score = rawScore - lower === 0.5 && lower % 2 === 0 ? lower : Math.round(rawScore);
+  const blocked = !agree || risk >= 80 || history >= 80 || data.isTor === true;
+  item.record = { score, country, blocked, expires: Math.min(now + 8 * 3600000, scamResult.value.expires) };
+  return item.record;
+}
+
+async function qxPhone(core) {
+  const title = "手机 IP 质量";
+  const show = (message) => $done({ title, message });
+  const { node, ...credentials } = phoneConfig;
+  const name = typeof $environment.params === "string" && $environment.params ? $environment.params : node;
+  if (!name) return show("请从节点的操作菜单运行 IP 质量。");
+  if (!Object.values(credentials).every((value) => typeof value === "string" && /^[A-Za-z0-9._~-]+$/.test(value))) {
+    return show("请在手机本地脚本中配置三家查询凭据。");
+  }
+  const key = "ip-quality-phone-v1-cache";
+  const lock = "ip-quality-phone-v1-lock";
+  const now = Date.now();
+  if (Number($prefs.valueForKey(lock) || 0) > now - 60000) return show("正在检测，请稍后再试。");
+  $prefs.setValueForKey(String(now), lock);
+  let message;
+  try {
+    // Verify the exact tag so a missing node can't be mistaken for its default route.
+    const result = await $configuration.sendMessage({ action: "get_server_description", content: name });
+    if (result?.error || typeof result?.ret?.[name] !== "string") {
+      throw new PhoneLookupError("请从节点的操作菜单运行 IP 质量，并确认 QX 隧道已开启。");
+    }
+    if (!result.ret[name]) throw new PhoneLookupError("找不到节点：" + name);
+    const { ip4, ip6 } = await probeExit(name);
+    const ips = [ip4, ip6].filter(Boolean);
+    let saved;
+    try {
+      saved = JSON.parse($prefs.valueForKey(key) || "{}");
+    } catch (_) {
+      saved = {};
+    }
+    const cache = Object.fromEntries(Object.entries(saved || {}).filter(([, item]) =>
+      item?.record?.expires > now || item?.scam?.expires > now));
+    const lookups = await Promise.allSettled(ips.map((ip) => phoneLookup(ip, cache, now)));
+    $prefs.setValueForKey(JSON.stringify(cache), key);
+    const evidence = lookups.map((result) => result.value);
+    const rating = core.assess(evidence, Date.now());
+    const failures = lookups.flatMap((result) => result.status === "rejected"
+      ? [result.reason instanceof PhoneLookupError ? result.reason.message : "信誉查询失败"]
+      : []);
+    const warning = !rating.country || evidence.some((record) => record?.blocked) ? rating.reason : "";
+    const details = failures.length ? [...new Set(failures)].join("，") : !ips.length ? "出口探测失败" : warning;
+    message = [
+      name, core.label(rating.score) + (rating.country ? " · " + rating.country : ""),
+      "IPv4 " + (ip4 || "未观测"), "IPv6 " + (ip6 || "未观测"), details,
+    ].filter(Boolean).join("\n");
+  } catch (error) {
+    message = error instanceof PhoneLookupError ? error.message : "检测失败，请确认 QX 隧道已开启。";
+  } finally {
+    $prefs.removeValueForKey(lock);
+  }
+  show(message);
+}
+
 async function qxMain(core) {
   const key = "ip-quality-v1-state";
   const lock = "ip-quality-v1-lock";
@@ -93,14 +268,6 @@ async function qxMain(core) {
     }
     return result.ret;
   };
-  const request = async (url, policy, extra = {}) => {
-    const res = await $task.fetch({
-      url, ...extra, opts: { policy, redirection: false, "skip-cert-verify": false, "auto-cookie": false },
-    });
-    if (res.statusCode !== 200) throw Error("HTTP " + res.statusCode);
-    return res.body;
-  };
-
   if (opts.mode === "report") {
     const lines = Object.values(rows)
       .sort((a, b) => (b.score ?? -1) - (a.score ?? -1))
@@ -146,17 +313,7 @@ async function qxMain(core) {
     const batchSize = Math.max(1, Math.min(8, Math.trunc(Number(opts.batch)) || 6));
     const batch = names.filter(due).sort((a, b) => Number(selected.has(b)) - Number(selected.has(a)) ||
       (rows[a]?.probed || 0) - (rows[b]?.probed || 0)).slice(0, batchSize);
-    const probe = async (name) => {
-      const start = Date.now();
-      const v4 = request("https://api.ipify.org/", name)
-        .then((body) => ({ ip: parseIP(body, 4), ms: Date.now() - start })).catch(() => null);
-      const v6 = request("https://api6.ipify.org/", name)
-        .then((body) => parseIP(body, 6)).catch(() => null);
-      const [ipv4, ipv6] = await Promise.all([v4, v6]);
-      return { name, ip4: ipv4?.ip || null, ip6: ipv6, latency: ipv4?.ms ?? -1 };
-    };
-
-    const observations = await Promise.all(batch.map(probe));
+    const observations = await Promise.all(batch.map(probeExit));
     const ips = [...new Set(observations.flatMap((x) => [x.ip4, x.ip6]).filter(Boolean))];
     let records = {};
     if (ips.length) {
@@ -224,4 +381,5 @@ async function qxMain(core) {
 }
 
 if (typeof module !== "undefined" && module.exports) module.exports = qualityCore();
+else if (localConfig.mode === "phone") qxPhone(qualityCore());
 else qxMain(qualityCore());
